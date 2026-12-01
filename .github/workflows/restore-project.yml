@@ -1,0 +1,35 @@
+name: Restore LEGIW project structure
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download repository
+        uses: actions/checkout@v4
+
+      - name: Extract LEGIW archive
+        run: |
+          test -f legiw-allege.zip
+          unzip -o legiw-allege.zip -d .
+          test -d src
+          test -d server
+          test -d migrations
+          test -d scripts
+          test -d public
+
+      - name: Save restored files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Restore complete LEGIW project structure"
+            git push
+          fi
