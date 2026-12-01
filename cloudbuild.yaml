@@ -1,0 +1,116 @@
+substitutions:
+  _SERVICE_NAME: replydesk
+  _REGION: europe-west2
+  _CLOUDSQL_CONNECTION_NAME: $PROJECT_ID:europe-west2:replydesk-pg
+  _SQL_DB_NAME: replydesk
+  _APP_URL: ''
+  _SASPAY_ENVIRONMENT: sandbox
+  _SASPAY_API_BASE_URL: ''
+  _SECRET_SQL_USER: replydesk-sql-user
+  _SECRET_SQL_PASSWORD: replydesk-sql-password
+  _SECRET_SQL_ADMIN_USER: replydesk-sql-admin-user
+  _SECRET_SQL_ADMIN_PASSWORD: replydesk-sql-admin-password
+  _SECRET_SASPAY_SECRET_KEY: replydesk-saspay-secret-key
+  _SECRET_SASPAY_WEBHOOK_SECRET: replydesk-saspay-webhook-secret
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  # 1. Build production REPLYDESK container image (includes Vite dist/, migrations/ & server)
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - gcr.io/$PROJECT_ID/${_SERVICE_NAME}:$BUILD_ID
+      - -t
+      - gcr.io/$PROJECT_ID/${_SERVICE_NAME}:latest
+      - .
+
+  # 2. Push container image to project registry
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - gcr.io/$PROJECT_ID/${_SERVICE_NAME}:$BUILD_ID
+
+  # 3. Execute PostgreSQL schema migrations via Cloud Run Job connected to Cloud SQL BEFORE shifting traffic.
+  # Required IAM permissions:
+  #   - Cloud Build SA: roles/run.admin, roles/iam.serviceAccountUser
+  #   - Cloud Run runtime SA: roles/cloudsql.client, roles/secretmanager.secretAccessor
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        set +x
+        gcloud run jobs deploy ${_SERVICE_NAME}-migrate \
+          --image=gcr.io/$PROJECT_ID/${_SERVICE_NAME}:$BUILD_ID \
+          --region=${_REGION} \
+          --set-cloudsql-instances=${_CLOUDSQL_CONNECTION_NAME} \
+          --set-env-vars=NODE_ENV=production,SQL_HOST=/cloudsql/${_CLOUDSQL_CONNECTION_NAME},SQL_DB_NAME=${_SQL_DB_NAME},SQL_SSL=disable \
+          --set-secrets=SQL_USER=${_SECRET_SQL_USER}:latest,SQL_PASSWORD=${_SECRET_SQL_PASSWORD}:latest,SQL_ADMIN_USER=${_SECRET_SQL_ADMIN_USER}:latest,SQL_ADMIN_PASSWORD=${_SECRET_SQL_ADMIN_PASSWORD}:latest \
+          --command=node \
+          --args=server/migrate.ts \
+          --max-retries=1 \
+          --task-timeout=300
+        gcloud run jobs execute ${_SERVICE_NAME}-migrate \
+          --region=${_REGION} \
+          --wait
+
+  # 4. Deploy publicly accessible Cloud Run service connected to Cloud SQL (europe-west2).
+  # Preserves existing service env vars via --update-env-vars and injects secrets from Secret Manager via --set-secrets.
+  # First deployment: Cloud Run starts even before APP_URL is known (payments stay guarded with 503 APP_URL_REQUIRED),
+  # then this step reads the assigned https://...run.app URL and sets APP_URL automatically if not already defined.
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        set +x
+        SASPAY_ENV_LOWER="$(echo "${_SASPAY_ENVIRONMENT}" | tr '[:upper:]' '[:lower:]')"
+        EFFECTIVE_SASPAY_URL="${_SASPAY_API_BASE_URL}"
+        if [ -z "${EFFECTIVE_SASPAY_URL}" ]; then
+          if [ "${SASPAY_ENV_LOWER}" = "production" ] || [ "${SASPAY_ENV_LOWER}" = "live" ]; then
+            EFFECTIVE_SASPAY_URL="https://api.saspay.me/api/v1"
+          else
+            EFFECTIVE_SASPAY_URL="https://sandbox-api.saspay.me/api/v1"
+          fi
+        fi
+
+        if [ "${SASPAY_ENV_LOWER}" = "production" ] || [ "${SASPAY_ENV_LOWER}" = "live" ]; then
+          if [[ "${EFFECTIVE_SASPAY_URL}" == *"sandbox"* ]]; then
+            echo "ERREUR CRITIQUE : SASPAY_ENVIRONMENT=${_SASPAY_ENVIRONMENT} ne peut pas pointer vers une URL sandbox (${EFFECTIVE_SASPAY_URL})." >&2
+            exit 1
+          fi
+        fi
+
+        ENV_VARS="NODE_ENV=production,SQL_HOST=/cloudsql/${_CLOUDSQL_CONNECTION_NAME},SQL_DB_NAME=${_SQL_DB_NAME},SQL_SSL=disable,SQL_POOL_MAX=10,SASPAY_ENVIRONMENT=${_SASPAY_ENVIRONMENT},SASPAY_API_BASE_URL=${EFFECTIVE_SASPAY_URL}"
+        if [ -n "${_APP_URL}" ]; then
+          ENV_VARS="${ENV_VARS},APP_URL=${_APP_URL}"
+        fi
+        gcloud run deploy ${_SERVICE_NAME} \
+          --image=gcr.io/$PROJECT_ID/${_SERVICE_NAME}:$BUILD_ID \
+          --region=${_REGION} \
+          --platform=managed \
+          --allow-unauthenticated \
+          --port=8080 \
+          --add-cloudsql-instances=${_CLOUDSQL_CONNECTION_NAME} \
+          --update-env-vars="${ENV_VARS}" \
+          --set-secrets=SQL_USER=${_SECRET_SQL_USER}:latest,SQL_PASSWORD=${_SECRET_SQL_PASSWORD}:latest,SASPAY_SECRET_KEY=${_SECRET_SASPAY_SECRET_KEY}:latest,SASPAY_WEBHOOK_SECRET=${_SECRET_SASPAY_WEBHOOK_SECRET}:latest
+
+        if [ -z "${_APP_URL}" ]; then
+          EXISTING_APP_URL="$(gcloud run services describe ${_SERVICE_NAME} --region=${_REGION} --format='json' | python3 -c "import json,sys; svc=json.load(sys.stdin); envs=svc.get('spec',{}).get('template',{}).get('spec',{}).get('containers',[{}])[0].get('env',[]); print(next((e.get('value','') for e in envs if e.get('name')=='APP_URL'), ''))" 2>/dev/null || true)"
+          if [ -z "${EXISTING_APP_URL}" ] || [ "${EXISTING_APP_URL}" = "MY_APP_URL" ]; then
+            SERVICE_URL="$(gcloud run services describe ${_SERVICE_NAME} --region=${_REGION} --format='value(status.url)')"
+            if [ -n "${SERVICE_URL}" ]; then
+              echo "Premier déploiement détecté : configuration automatique de APP_URL=${SERVICE_URL}."
+              gcloud run services update ${_SERVICE_NAME} \
+                --region=${_REGION} \
+                --update-env-vars="APP_URL=${SERVICE_URL}"
+            fi
+          fi
+        fi
+
+images:
+  - gcr.io/$PROJECT_ID/${_SERVICE_NAME}:$BUILD_ID
+  - gcr.io/$PROJECT_ID/${_SERVICE_NAME}:latest

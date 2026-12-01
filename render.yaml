@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: legiw
+    runtime: node
+    region: frankfurt
+    plan: free
+    healthCheckPath: /api/health
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SASPAY_ENVIRONMENT
+        value: sandbox
+      - key: SASPAY_API_BASE_URL
+        value: https://sandbox-api.saspay.me/api/v1
+      - key: LEGIW_AUTO_SEED_DEMO
+        value: "false"
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_URL_UNPOOLED
+        sync: false

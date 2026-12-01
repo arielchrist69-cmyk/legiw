@@ -1,0 +1,6 @@
+{
+  "name": "ReplyDesk",
+  "description": "Plateforme SaaS de support client multicanal, gestion de tickets, conversations clients et facturation SasPay.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
